@@ -1,0 +1,162 @@
+# Source: ADR-012 (build once, promote the same artifact; migration role; approval before prod), ADR-015, ADR-016, ADR-007 (job switches),
+#         Deploy Plan Step 5 and Rules 5, 6, 7; checklist B and D; DoD-01 (smoke: unauthenticated request returns no data)
+# PROVISIONAL: ADR-012 Proposed
+# PROVISIONAL: ADR-015 Proposed
+# PROVISIONAL: ADR-016 Proposed
+# PROVISIONAL: ADR-007 Proposed — blocked by Q-002
+# PROVISIONAL: ADR-001 Proposed — blocked by AQ-001
+# NOT RUN, NOT VALIDATED: actionlint is not installed. Every "<<PIN-SHA-...>>" must be replaced before first run (plan section 11).
+#
+# Reusable workflow: deploys ONE artifact (identified by commit SHA) to ONE environment with that environment's identity.
+# Called by pipeline.yml (forward promotion) and rollback.yml (redeploy of an earlier SHA). Nothing is rebuilt here.
+#
+# Per environment the GitHub environment variables below must exist (non-secret identifiers, copied from the Terraform outputs and
+# the customer's tenant; manual prerequisite P-07):
+#   <env>         AZURE_CLIENT_ID (deploy identity), AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID, AZURE_RESOURCE_GROUP, AZURE_WEBAPP_NAME,
+#                 ENTRA_AUTHORITY_HOST, SMOKE_PROTECTED_PATHS
+#   <env>-migrate AZURE_CLIENT_ID (migration identity), AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID
+# Repository variable: RUNNER_IMAGE (exact runner label, pinned by the owner: Rule 9).
+name: deploy-environment
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: dev, test or prod
+        type: string
+        required: true
+      sha:
+        description: Commit SHA that identifies the artifact (artifact name app-<sha>)
+        type: string
+        required: true
+      run_id:
+        description: Id of the workflow run that built and uploaded the artifact
+        type: string
+        required: true
+      use_slot:
+        description: Deploy to the staging slot, smoke test it, swap, and swap back on failure (only where the tier has slots, prod)
+        type: boolean
+        required: true
+      pause_jobs:
+        description: Turn the scheduled jobs off during the deployment (tiers without slots, used by rollback)
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  migrate:
+    # DISABLED (documented, not omitted): the application has no schema or migration tool yet, and the runner cannot reach a private
+    # database (AQ-014). When enabled this job signs in with the <env>-migrate identity (role db_migration), runs the migration, and
+    # must finish BEFORE the application switch. Migrations must be backward compatible with the previous release (checklist B, D).
+    if: ${{ false }}
+    runs-on: ${{ vars.RUNNER_IMAGE }}
+    environment: ${{ inputs.environment }}-migrate
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Disabled placeholder
+        run: |
+          echo "::error::Database migration step is disabled until AQ-014 is answered."
+          exit 1
+
+  deploy:
+    needs: [migrate]
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: ${{ vars.RUNNER_IMAGE }}
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: deploy-${{ inputs.environment }}
+      cancel-in-progress: false
+    permissions:
+      id-token: write
+      contents: read
+      actions: read
+    env:
+      RG: ${{ vars.AZURE_RESOURCE_GROUP }}
+      APP: ${{ vars.AZURE_WEBAPP_NAME }}
+      ENTRA_AUTHORITY_HOST: ${{ vars.ENTRA_AUTHORITY_HOST }}
+      SMOKE_PROTECTED_PATHS: ${{ vars.SMOKE_PROTECTED_PATHS }}
+    steps:
+      - uses: actions/checkout@<<PIN-SHA-actions-checkout>>
+        with:
+          persist-credentials: false
+
+      # Same artifact for every environment (Rule 5). If it has expired (ADR-016) this step fails; it is never rebuilt.
+      - uses: actions/download-artifact@<<PIN-SHA-actions-download-artifact>>
+        with:
+          name: app-${{ inputs.sha }}
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+          path: artifact
+
+      - name: Verify the artifact checksum
+        working-directory: artifact
+        run: sha256sum --check "app-${{ inputs.sha }}.zip.sha256"
+
+      - uses: azure/login@<<PIN-SHA-azure-login>>
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Pause scheduled jobs (tiers without slots)
+        if: ${{ inputs.pause_jobs }}
+        run: |
+          set -euo pipefail
+          for s in RELEASE_JOB_ENABLED RETENTION_PURGE_ENABLED; do
+            v="$(az webapp config appsettings list -g "$RG" -n "$APP" --query "[?name=='$s'].value | [0]" -o tsv)"
+            echo "PREV_$s=$v" >> "$GITHUB_ENV"
+          done
+          az webapp config appsettings set -g "$RG" -n "$APP" --settings RELEASE_JOB_ENABLED=false RETENTION_PURGE_ENABLED=false --output none
+
+      - name: Deploy the artifact
+        run: |
+          set -euo pipefail
+          slot_args=()
+          if [ "${{ inputs.use_slot }}" = "true" ]; then slot_args=(--slot staging); fi
+          az webapp deploy -g "$RG" -n "$APP" "${slot_args[@]}" \
+            --src-path "artifact/app-${{ inputs.sha }}.zip" --type zip
+
+      - name: Smoke test (target slot or app)
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.use_slot }}" = "true" ]; then
+            host="$(az webapp show -g "$RG" -n "$APP" --slot staging --query defaultHostName -o tsv)"
+          else
+            host="$(az webapp show -g "$RG" -n "$APP" --query defaultHostName -o tsv)"
+          fi
+          bash .github/scripts/smoke.sh "https://${host}"
+
+      - name: Swap staging slot into production
+        if: ${{ inputs.use_slot }}
+        run: |
+          az webapp deployment slot swap -g "$RG" -n "$APP" --slot staging --target-slot production
+
+      - name: Smoke test production after the swap
+        id: smoke_prod
+        if: ${{ inputs.use_slot }}
+        run: |
+          set -euo pipefail
+          host="$(az webapp show -g "$RG" -n "$APP" --query defaultHostName -o tsv)"
+          bash .github/scripts/smoke.sh "https://${host}"
+
+      # Automatic rollback (checklist D: slot swap back). The previous version is still in the staging slot after a swap.
+      - name: Swap back after a failed production smoke test
+        if: ${{ failure() && inputs.use_slot && steps.smoke_prod.outcome == 'failure' }}
+        run: |
+          az webapp deployment slot swap -g "$RG" -n "$APP" --slot staging --target-slot production
+          host="$(az webapp show -g "$RG" -n "$APP" --query defaultHostName -o tsv)"
+          bash .github/scripts/smoke.sh "https://${host}"
+
+      - name: Resume scheduled jobs after a successful smoke test
+        if: ${{ success() && inputs.pause_jobs }}
+        run: |
+          az webapp config appsettings set -g "$RG" -n "$APP" --settings \
+            RELEASE_JOB_ENABLED="${PREV_RELEASE_JOB_ENABLED}" RETENTION_PURGE_ENABLED="${PREV_RETENTION_PURGE_ENABLED}" --output none
+
+      - name: Scheduled jobs stay paused after a failed deployment
+        if: ${{ failure() && inputs.pause_jobs }}
+        run: |
+          echo "::warning::Scheduled jobs were left PAUSED because the smoke test failed. Re-enable them by hand after the fix (runbook section 4)."

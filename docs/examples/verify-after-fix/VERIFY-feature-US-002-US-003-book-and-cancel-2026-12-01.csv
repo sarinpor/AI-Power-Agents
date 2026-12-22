@@ -1,0 +1,12 @@
+story_id,ac_id,tc_id,test_ref,test_result,verdict,note
+US-002,AC-US002-01,TC-005,test/bookings.test.js:21,pass,Verified,"Asserts room, employee, start, end, status Confirmed and Orchid absent from search for 10:00-11:00; other rooms still listed"
+US-002,AC-US002-02,TC-006,test/bookings.test.js:42,pass,Verified,"09:00-12:30 rejected with status 400 and message 'cannot exceed 3 hours'; no booking stored; BRL-001 = 3 h at src/bookings.js:7 matches SRS v0.4"
+US-002,AC-US002-03,TC-007,test/bookings.test.js:53,pass,Verified,"09:00-12:00 accepted with status Confirmed; boundary correct (hours > 3 rejects)"
+US-002,AC-US002-04,TC-008,test/bookings.test.js:61,pass,Verified,"E2002 10:00-11:00 exists; E1001 10:30-11:30 rejected 'already booked'; one booking remains and is deep-equal to before"
+US-002,AC-US002-05,TC-009,test/bookings.test.js:91,pass,Verified,"Verified at in-memory service layer only (two requests via Promise.allSettled: exactly 1 booking, 1 BookingError 'already booked', 1 audit entry); persistence-layer guarantee not present - see report section 6 (Not checkable here)"
+US-002,AC-US002-06,TC-010,test/bookings.test.js:77,pass,Verified,"Verified at service layer; HTTP layer not present: BookingError.status 403 and no booking stored"
+US-003,AC-US003-01,TC-011,test/cancel.test.js:22,pass,Verified,"Clock 2026-12-13 09:00; status Cancelled; Orchid in search for 14:00-15:00"
+US-003,AC-US003-02,TC-012,test/cancel.test.js:30,pass,Verified,"Clock 13:31 rejected with '30 minutes before the start time' message; status stays Confirmed; no audit entry; CANCEL_CUTOFF_MINUTES = 30 at src/bookings.js:49 matches SRS v0.4"
+US-003,AC-US003-03,TC-013,test/cancel.test.js:41,pass,Verified,"Clock 10:20 on 10:00-11:00 booking rejected; status stays Confirmed (AC requires no specific message)"
+US-003,AC-US003-04,TC-014,test/cancel.test.js:62,pass,Verified,"Verified at service layer; HTTP layer not present: E1001 cancelling E2002's Lotus booking gets status 403; booking stays Confirmed; no audit entry. Owner check src/bookings.js:57-59"
+US-003,AC-US003-05,TC-049,test/cancel.test.js:47,pass,Verified,"Clock 13:30 for 14:00 start gives status Cancelled; boundary inclusive (minutes < 30 rejects)"

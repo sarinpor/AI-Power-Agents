@@ -1,0 +1,215 @@
+﻿diff --git a/src/bookings.js b/src/bookings.js
+index 0e047d6..c73ce49 100644
+--- a/src/bookings.js
++++ b/src/bookings.js
+@@ -3,9 +3,8 @@
+ const { overlaps, minutesBetween } = require('./time');
+ const { writeAudit } = require('./audit');
+ const { isActive } = require('./search');
+-const { scheduleReminder } = require('./reminders');
+ 
+-const MAX_BOOKING_HOURS = 4; // BRL-001
++const MAX_BOOKING_HOURS = 3; // BRL-001, SRS v0.4
+ 
+ class BookingError extends Error {
+   constructor(message, status = 400) {
+@@ -44,11 +43,10 @@ function createBooking(store, actor, { roomId, employeeId, start, end }, now) {
+   };
+   store.bookings.push(booking);
+   writeAudit(store, { user: actor.id, action: 'create', entity: 'booking', before: null, after: { ...booking }, at: now });
+-  scheduleReminder(store, booking);
+   return booking;
+ }
+ 
+-const CANCEL_CUTOFF_MINUTES = 15; // BRL-003
++const CANCEL_CUTOFF_MINUTES = 30; // BRL-003, SRS v0.4 (cut-off minute inclusive)
+ 
+ // US-003 / FR-003
+ function cancelBooking(store, actor, bookingId, now) {
+@@ -56,13 +54,18 @@ function cancelBooking(store, actor, bookingId, now) {
+   if (!booking) {
+     throw new BookingError('Booking not found', 404);
+   }
++  if (booking.employeeId !== actor.id) {
++    throw new BookingError('You can only cancel your own bookings', 403); // NFR-SEC-002
++  }
+   if (now >= booking.start) {
+     throw new BookingError('The booking has already started');
+   }
+   if (minutesBetween(now, booking.start) < CANCEL_CUTOFF_MINUTES) {
+     throw new BookingError(`Cancellation closes ${CANCEL_CUTOFF_MINUTES} minutes before the start time`);
+   }
++  const before = { ...booking };
+   booking.status = 'Cancelled';
++  writeAudit(store, { user: actor.id, action: 'cancel', entity: 'booking', before, after: { ...booking }, at: now }); // NFR-SEC-004
+   return booking;
+ }
+ 
+diff --git a/test/bookings.test.js b/test/bookings.test.js
+index c124e9f..3762452 100644
+--- a/test/bookings.test.js
++++ b/test/bookings.test.js
+@@ -3,10 +3,12 @@
+ const test = require('node:test');
+ const assert = require('node:assert/strict');
+ const { createStore, addRoom } = require('../src/store');
+-const { createBooking } = require('../src/bookings');
++const { createBooking, BookingError } = require('../src/bookings');
++const { searchRooms } = require('../src/search');
+ const { at } = require('../src/time');
+ 
+ const E1001 = { id: 'E1001', role: 'Employee' };
++const E2002 = { id: 'E2002', role: 'Employee' };
+ const NOW = at('2026-12-01 09:00');
+ 
+ function seed() {
+@@ -18,19 +20,32 @@ function seed() {
+ 
+ test('[TC-005] books an available room', () => {
+   const store = seed();
++  const slot = { start: at('2026-12-15 10:00'), end: at('2026-12-15 11:00'), minCapacity: 1 };
++  assert.ok(searchRooms(store, slot).includes('Orchid'), 'Given: Orchid is free before booking');
++
+   const booking = createBooking(store, E1001, {
+-    roomId: 'Orchid', employeeId: 'E1001', start: at('2026-12-15 10:00'), end: at('2026-12-15 11:00'),
++    roomId: 'Orchid', employeeId: 'E1001', start: slot.start, end: slot.end,
+   }, NOW);
+-  assert.ok(booking);
++
++  assert.equal(store.bookings.length, 1);
++  assert.equal(store.bookings[0], booking);
++  assert.equal(booking.roomId, 'Orchid');
++  assert.equal(booking.employeeId, 'E1001');
++  assert.deepEqual(booking.start, at('2026-12-15 10:00'));
++  assert.deepEqual(booking.end, at('2026-12-15 11:00'));
++  assert.equal(booking.status, 'Confirmed');
++  const free = searchRooms(store, slot);
++  assert.ok(!free.includes('Orchid'), 'And: Orchid is not in the search results');
++  assert.ok(free.includes('Lotus'), 'other rooms are still listed');
+ });
+ 
+-test('[TC-006] rejects a booking over the maximum length', () => {
++test('[TC-006] rejects a booking over the 3-hour maximum (BRL-001)', () => {
+   const store = seed();
+   assert.throws(
+     () => createBooking(store, E1001, {
+-      roomId: 'Orchid', employeeId: 'E1001', start: at('2026-12-15 09:00'), end: at('2026-12-15 13:30'),
++      roomId: 'Orchid', employeeId: 'E1001', start: at('2026-12-15 09:00'), end: at('2026-12-15 12:30'),
+     }, NOW),
+-    /cannot exceed/
++    (err) => err.status === 400 && /cannot exceed 3 hours/.test(err.message)
+   );
+   assert.equal(store.bookings.length, 0);
+ });
+@@ -69,3 +84,28 @@ test('[TC-010] rejects booking on behalf of another employee with 403', () => {
+   );
+   assert.equal(store.bookings.length, 0);
+ });
++
++// Proves only the in-process (in-memory store) layer: two requests started together
++// yield one booking and one rejection. The guarantee for a real persistence layer
++// (transaction or unique/exclusion constraint) belongs to the story that builds it.
++test('[TC-009] two simultaneous requests for the same slot: exactly one booking (in-memory layer only)', async () => {
++  const store = seed();
++  const slot = { start: at('2026-12-15 14:00'), end: at('2026-12-15 15:00') };
++  const request = (actor) => Promise.resolve().then(() => createBooking(store, actor, {
++    roomId: 'Orchid', employeeId: actor.id, ...slot,
++  }, NOW));
++
++  const results = await Promise.allSettled([request(E1001), request(E2002)]);
++
++  const fulfilled = results.filter((r) => r.status === 'fulfilled');
++  const rejected = results.filter((r) => r.status === 'rejected');
++  assert.equal(fulfilled.length, 1);
++  assert.equal(rejected.length, 1);
++  assert.ok(rejected[0].reason instanceof BookingError);
++  assert.match(rejected[0].reason.message, /already booked/);
++  const forSlot = store.bookings.filter((b) => b.roomId === 'Orchid'
++    && b.start.getTime() === slot.start.getTime() && b.end.getTime() === slot.end.getTime());
++  assert.equal(forSlot.length, 1);
++  assert.equal(forSlot[0], fulfilled[0].value);
++  assert.equal(store.audit.length, 1, 'the rejected request leaves no audit entry');
++});
+diff --git a/test/cancel.test.js b/test/cancel.test.js
+index 6cc6ad7..e918185 100644
+--- a/test/cancel.test.js
++++ b/test/cancel.test.js
+@@ -8,6 +8,7 @@ const { searchRooms } = require('../src/search');
+ const { at } = require('../src/time');
+ 
+ const E1001 = { id: 'E1001', role: 'Employee' };
++const E2002 = { id: 'E2002', role: 'Employee' };
+ 
+ function seedWithBooking(start, end) {
+   const store = createStore();
+@@ -28,11 +29,13 @@ test('[TC-011] cancels a future booking and frees the room', () => {
+ 
+ test('[TC-012] rejects cancellation after the 30-minute cut-off', () => {
+   const { store, booking } = seedWithBooking('2026-12-15 14:00', '2026-12-15 15:00');
++  const entriesBefore = store.audit.length;
+   assert.throws(
+     () => cancelBooking(store, E1001, booking.id, at('2026-12-15 13:31')),
+     /30 minutes before the start time/
+   );
+   assert.equal(booking.status, 'Confirmed');
++  assert.equal(store.audit.length, entriesBefore, 'no audit entry for the rejected cancel');
+ });
+ 
+ test('[TC-013] rejects cancellation once the booking has started', () => {
+@@ -55,3 +58,36 @@ test('cancelled booking no longer blocks a new booking', () => {
+   }, at('2026-12-13 09:05'));
+   assert.equal(again.status, 'Confirmed');
+ });
++
++test('[TC-014] rejects cancelling another employee\'s booking with 403 and leaves it Confirmed', () => {
++  const store = createStore();
++  addRoom(store, { id: 'Lotus', capacity: 4 });
++  const booking = createBooking(store, E2002, {
++    roomId: 'Lotus', employeeId: 'E2002', start: at('2026-12-15 14:00'), end: at('2026-12-15 15:00'),
++  }, at('2026-12-01 09:00'));
++  const auditBefore = store.audit.length;
++
++  assert.throws(
++    () => cancelBooking(store, E1001, booking.id, at('2026-12-13 09:00')),
++    (err) => err.status === 403
++  );
++
++  assert.equal(booking.status, 'Confirmed');
++  assert.equal(store.audit.length, auditBefore, 'no audit entry for the rejected cancel');
++});
++
++// Cancel half of AC-US012-03 at the booking layer (DoD-03); the rest of US-012 is not in this scope.
++test('[TC-044] cancelling writes an audit entry with user, timestamp and before/after status (DoD-03)', () => {
++  const { store, booking } = seedWithBooking('2026-12-15 14:00', '2026-12-15 15:00');
++  const entriesBefore = store.audit.length;
++
++  cancelBooking(store, E1001, booking.id, at('2026-12-13 09:00'));
++
++  assert.equal(store.audit.length, entriesBefore + 1);
++  const entry = store.audit[store.audit.length - 1];
++  assert.equal(entry.user, 'E1001');
++  assert.deepEqual(entry.at, at('2026-12-13 09:00'));
++  assert.equal(entry.action, 'cancel');
++  assert.equal(entry.before.status, 'Confirmed');
++  assert.equal(entry.after.status, 'Cancelled');
++});
+diff --git a/test/reminders.test.js b/test/reminders.test.js
+deleted file mode 100644
+index 7e3109a..0000000
+--- a/test/reminders.test.js
++++ /dev/null
+@@ -1,14 +0,0 @@
+-'use strict';
+-
+-const test = require('node:test');
+-const assert = require('node:assert/strict');
+-const { createStore } = require('../src/store');
+-const { scheduleReminder } = require('../src/reminders');
+-const { at } = require('../src/time');
+-
+-test('[TC-024] schedules an email reminder 15 minutes before the meeting', () => {
+-  const store = createStore();
+-  scheduleReminder(store, { id: 1, employeeId: 'E1001', start: at('2026-12-15 10:00') });
+-  assert.equal(store.reminders.length, 1);
+-  assert.deepEqual(store.reminders[0].sendAt, at('2026-12-15 09:45'));
+-});

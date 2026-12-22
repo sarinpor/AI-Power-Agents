@@ -1,0 +1,266 @@
+# Source: ADR-012 (stages: build, unit and authorization tests, deploy dev, integration tests, deploy test (load test, UAT), manual approval, deploy prod),
+#         ADR-015, ADR-016, DoD-01..03, NFR-PERF-001 (TC-004), T-012 (tampered build), T-021 (leaked secret), T-029 (pipeline privilege),
+#         checklist B and C
+# PROVISIONAL: ADR-012 Proposed
+# PROVISIONAL: ADR-015 Proposed
+# PROVISIONAL: ADR-016 Proposed
+# PROVISIONAL: ADR-001 Proposed — blocked by AQ-001
+# NOT RUN, NOT VALIDATED: actionlint is not installed and the workflow was never executed. Every "<<PIN-...>>" marker must be
+# replaced with a verified commit SHA or version before first run (plan section 11); until then GitHub cannot resolve the actions.
+#
+# Triggers: pull requests run build and security gates only (no cloud identity, no deployment). A push to main promotes
+# the SAME artifact (named app-<commit sha>) dev -> test -> prod. Prod needs the named approval and a PASS verification report.
+name: pipeline
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Nothing by default; every job asks for what it needs (checklist B).
+permissions: {}
+
+concurrency:
+  group: pipeline-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Node.js 22.6.0: the version used for the verification report of 2026-11-30 and installed locally (CLAUDE.md says Node.js 22).
+  NODE_VERSION: "22.6.0"
+  # Exact version to be filled in by the owner (plan section 11). The job below fails while the marker is present.
+  CHECKOV_VERSION: "<<PIN-VERSION-checkov>>"
+
+jobs:
+  # ---------------------------------------------------------------- Build and verify
+  build:
+    runs-on: ${{ vars.RUNNER_IMAGE }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@<<PIN-SHA-actions-checkout>>
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@<<PIN-SHA-actions-setup-node>>
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Record tool versions (evidence)
+        run: |
+          node --version
+          npm --version
+
+      # Install from the lock file (checklist B). `npm ci` fails when package-lock.json is missing: today it IS missing (AQ-012).
+      - name: Install from lock file
+        run: npm ci
+
+      - name: Unit and authorization tests with coverage output
+        run: |
+          set -o pipefail
+          npm test -- --experimental-test-coverage | tee test-output.txt
+
+      # Tests carry TC IDs (CLAUDE.md, STORIES.md). Evidence for DoD-02 and the verification report.
+      - name: Every test carries a TC ID, none carries a deprecated one
+        run: |
+          set -euo pipefail
+          untagged="$(grep -rnE "^[[:space:]]*(test|it)\(" test | grep -v "\[TC-" || true)"
+          if [ -n "$untagged" ]; then echo "::error::Tests without a TC ID:"; echo "$untagged"; exit 1; fi
+          # TC-024 and TC-025 are Deprecated (CR-001, STORIES.md "Deprecated Items")
+          deprecated="$(grep -rnE "\[TC-(024|025)\]" test || true)"
+          if [ -n "$deprecated" ]; then echo "::error::Tests tagged with deprecated TC IDs:"; echo "$deprecated"; exit 1; fi
+
+      # DoD-02 / NFR-SEC-002: authorization tests are a BLOCKING gate. TC list from ARCHITECTURE section 10.
+      - name: Authorization tests exist (DoD-02)
+        run: |
+          set -euo pipefail
+          missing=""
+          for n in 010 014 019 027 029 033 039 040 041 064; do
+            grep -rq "\[TC-$n\]" test || missing="$missing TC-$n"
+          done
+          if [ -n "$missing" ]; then echo "::error::Authorization test cases missing:$missing"; exit 1; fi
+
+      # The artifact must be startable. Today package.json has no start script and the repository has no web layer (AQ-012).
+      - name: Package once (production dependencies only, nothing is built at deploy time)
+        run: |
+          set -euo pipefail
+          node -e "const s=require('./package.json').scripts||{}; if(!s.start){console.error('package.json has no start script: nothing to deploy (AQ-012)'); process.exit(1)}"
+          npm ci --omit=dev
+          mkdir -p dist
+          zip -qr "dist/app-${GITHUB_SHA}.zip" src package.json package-lock.json node_modules
+          (cd dist && sha256sum "app-${GITHUB_SHA}.zip" > "app-${GITHUB_SHA}.zip.sha256")
+
+      # SBOM with the npm bundled with Node 22.6.0. Evidence for T-012.
+      - name: Software bill of materials
+        run: npm sbom --sbom-format cyclonedx > "dist/sbom-${GITHUB_SHA}.cdx.json"
+
+      - uses: actions/upload-artifact@<<PIN-SHA-actions-upload-artifact>>
+        with:
+          name: app-${{ github.sha }}
+          path: |
+            dist/app-${{ github.sha }}.zip
+            dist/app-${{ github.sha }}.zip.sha256
+            dist/sbom-${{ github.sha }}.cdx.json
+            test-output.txt
+          if-no-files-found: error
+          # ADR-016: the retention window is a decision of the owner (AQ-019), so no default is written here.
+          retention-days: ${{ vars.ARTIFACT_RETENTION_DAYS }}
+
+  # ---------------------------------------------------------------- Security gates (fail the build)
+  secret-scan:
+    # T-021 leaked secret. Fails on any finding.
+    runs-on: ${{ vars.RUNNER_IMAGE }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@<<PIN-SHA-actions-checkout>>
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: gitleaks/gitleaks-action@<<PIN-SHA-gitleaks-gitleaks-action>>   # check the licence terms for organisation accounts (plan section 11)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+  dependency-scan:
+    # T-012 tampered or vulnerable dependency. Fails at severity high or critical (stated in plan section 5).
+    runs-on: ${{ vars.RUNNER_IMAGE }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@<<PIN-SHA-actions-checkout>>
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@<<PIN-SHA-actions-setup-node>>
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - run: npm ci
+      - run: npm audit --audit-level=high
+
+  static-analysis:
+    # Static analysis (T-011 injection, T-005 and similar). Findings appear as code-scanning alerts; the merge gate is the branch ruleset
+    # "code scanning results" (manual prerequisite P-09), because the analyze step itself does not fail the build.
+    runs-on: ${{ vars.RUNNER_IMAGE }}
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@<<PIN-SHA-actions-checkout>>
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@<<PIN-SHA-github-codeql-action>>
+        with:
+          languages: javascript-typescript
+      - uses: github/codeql-action/analyze@<<PIN-SHA-github-codeql-action>>
+
+  iac-scan:
+    # IaC misconfiguration scan over infra/ (T-021, T-028). Fails on any failed check.
+    runs-on: ${{ vars.RUNNER_IMAGE }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@<<PIN-SHA-actions-checkout>>
+        with:
+          persist-credentials: false
+      - name: Refuse an unpinned scanner
+        run: |
+          case "$CHECKOV_VERSION" in *"<<"*) echo "::error::CHECKOV_VERSION is not pinned (plan section 11)"; exit 1 ;; esac
+      - name: Install the pinned scanner and scan
+        run: |
+          python3 -m pip install "checkov==${CHECKOV_VERSION}"
+          checkov -d infra --framework terraform
+
+  # Container image scan: not applicable. No image is built (ADR-002 Option A, ADR-016).
+
+  # ---------------------------------------------------------------- Promotion (push to main only)
+  deploy-dev:
+    if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
+    needs: [build, secret-scan, dependency-scan, static-analysis, iac-scan]
+    permissions:
+      id-token: write
+      contents: read
+      actions: read
+    uses: ./.github/workflows/deploy-environment.yml
+    with:
+      environment: dev
+      sha: ${{ github.sha }}
+      run_id: ${{ github.run_id }}
+      use_slot: false
+
+  integration-tests-dev:
+    # DISABLED (documented, not omitted): integration tests against the dev Entra test tenant (TC-034 and related) do not exist yet,
+    # and the test tenant, users E1001, E2002, A001 and the app registration are not provided (AQ-008, Q-012).
+    # Enable when the suite exists; it must fail the pipeline.
+    if: ${{ false }}
+    needs: [deploy-dev]
+    runs-on: ${{ vars.RUNNER_IMAGE }}
+    steps:
+      - run: exit 1
+
+  deploy-test:
+    needs: [deploy-dev]
+    permissions:
+      id-token: write
+      contents: read
+      actions: read
+    uses: ./.github/workflows/deploy-environment.yml
+    with:
+      environment: test
+      sha: ${{ github.sha }}
+      run_id: ${{ github.run_id }}
+      use_slot: false
+
+  load-test:
+    # DISABLED (documented, not omitted): TC-004 / NFR-PERF-001 (p95 < 800 ms, 100 concurrent users) runs in TEST only, never in prod.
+    # No load-test tool or script exists and the data volume is open (Q-020). Evidence must be attached to the plan (criterion 7, 6).
+    if: ${{ false }}
+    needs: [deploy-test]
+    runs-on: ${{ vars.RUNNER_IMAGE }}
+    steps:
+      - run: exit 1
+
+  restore-test:
+    # DISABLED (documented, not omitted): point-in-time restore into a NEW server in TEST (ADR-013, checklist C). It is a manual
+    # exercise today (runbook section 8); automate when the owner agrees the procedure. Evidence is recorded in the plan.
+    if: ${{ false }}
+    needs: [deploy-test]
+    runs-on: ${{ vars.RUNNER_IMAGE }}
+    steps:
+      - run: exit 1
+
+  verification-gate:
+    # Prod only. FAILS CLOSED: the latest verification report must be PASS for this commit (checklist E1). See AQ-013.
+    if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
+    needs: [deploy-test]
+    runs-on: ${{ vars.RUNNER_IMAGE }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@<<PIN-SHA-actions-checkout>>
+        with:
+          persist-credentials: false
+      - run: bash .github/scripts/check-verification.sh "${GITHUB_SHA}"
+
+  approve-prod:
+    # Named approval (Rule 6). The GitHub environment "prod-approval" must list the approver group as required reviewers (AQ-010).
+    # This environment has NO cloud identity and no federated credential: approval is separate from deployment.
+    needs: [verification-gate]
+    runs-on: ${{ vars.RUNNER_IMAGE }}
+    environment: prod-approval
+    permissions: {}
+    steps:
+      - run: echo "Production deployment of ${GITHUB_SHA} approved through the environment protection rule."
+
+  deploy-prod:
+    needs: [approve-prod]
+    permissions:
+      id-token: write
+      contents: read
+      actions: read
+    uses: ./.github/workflows/deploy-environment.yml
+    with:
+      environment: prod
+      sha: ${{ github.sha }}
+      run_id: ${{ github.run_id }}
+      use_slot: true

@@ -1,0 +1,130 @@
+# Source: Deploy Plan Rule 7 and Step 5 (rollback workflow: manual, redeploys a chosen earlier artifact by SHA, re-runs smoke tests),
+#         checklist D (application rollback per tier: slot swap back where the tier has slots, otherwise redeploy; scheduled jobs paused first),
+#         ADR-012, ADR-016
+# PROVISIONAL: ADR-012 Proposed
+# PROVISIONAL: ADR-015 Proposed
+# PROVISIONAL: ADR-016 Proposed
+# NOT RUN, NOT VALIDATED: actionlint is not installed; the workflow has never been dry-run (checklist B asks for a dry-run review).
+#
+# Database rollback is NOT part of this workflow: migrations are forward-only and backward compatible (checklist D); a data restore
+# goes to a NEW server and needs approval (runbook section 8).
+name: rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment to roll back
+        type: choice
+        options: [dev, test, prod]
+        required: true
+      sha:
+        description: Full 40-character commit SHA of the artifact to run
+        type: string
+        required: true
+      run_id:
+        description: Id of the pipeline run that built that artifact (artifact app-<sha>)
+        type: string
+        required: true
+      method:
+        description: redeploy = deploy that artifact again; swap-back = prod only, swap the staging slot (previous version) back into production
+        type: choice
+        options: [redeploy, swap-back]
+        default: redeploy
+      reason:
+        description: Why (recorded in the run, quoted in the incident review)
+        type: string
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: rollback-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ${{ vars.RUNNER_IMAGE }}
+    permissions:
+      contents: read
+      actions: read
+    env:
+      SHA: ${{ inputs.sha }}
+      RUN_ID: ${{ inputs.run_id }}
+      ENVIRONMENT: ${{ inputs.environment }}
+      METHOD: ${{ inputs.method }}
+      REASON: ${{ inputs.reason }}   # free text: passed through the environment, never interpolated into the script
+    steps:
+      - name: Validate the inputs and that the artifact belongs to that SHA
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$SHA" | grep -qE '^[0-9a-f]{40}$' || { echo "::error::sha must be 40 lowercase hex characters"; exit 1; }
+          printf '%s' "$RUN_ID" | grep -qE '^[0-9]+$' || { echo "::error::run_id must be a number"; exit 1; }
+          if [ "$METHOD" = "swap-back" ] && [ "$ENVIRONMENT" != "prod" ]; then
+            echo "::error::swap-back exists only where the tier has a slot (prod). dev and test use redeploy (AQ-015)."; exit 1
+          fi
+          head="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}" --jq .head_sha)"
+          [ "$head" = "$SHA" ] || { echo "::error::run $RUN_ID built $head, not $SHA"; exit 1; }
+          echo "Rollback of $ENVIRONMENT to $SHA by method $METHOD. Reason: $REASON"
+
+  approve-prod:
+    # Prod changes need the named approval, rollback included (Rule 6).
+    if: ${{ inputs.environment == 'prod' }}
+    needs: [validate]
+    runs-on: ${{ vars.RUNNER_IMAGE }}
+    environment: prod-approval
+    permissions: {}
+    steps:
+      - run: echo "Production rollback approved through the environment protection rule."
+
+  redeploy:
+    if: ${{ !failure() && !cancelled() && inputs.method == 'redeploy' }}
+    needs: [validate, approve-prod]
+    permissions:
+      id-token: write
+      contents: read
+      actions: read
+    uses: ./.github/workflows/deploy-environment.yml
+    with:
+      environment: ${{ inputs.environment }}
+      sha: ${{ inputs.sha }}
+      run_id: ${{ inputs.run_id }}
+      use_slot: ${{ inputs.environment == 'prod' }}
+      # Tiers without slots: pause the scheduled jobs before, resume after the smoke test (checklist D).
+      pause_jobs: ${{ inputs.environment != 'prod' }}
+
+  swap-back:
+    if: ${{ !failure() && !cancelled() && inputs.method == 'swap-back' }}
+    needs: [validate, approve-prod]
+    runs-on: ${{ vars.RUNNER_IMAGE }}
+    environment: prod
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      RG: ${{ vars.AZURE_RESOURCE_GROUP }}
+      APP: ${{ vars.AZURE_WEBAPP_NAME }}
+      ENTRA_AUTHORITY_HOST: ${{ vars.ENTRA_AUTHORITY_HOST }}
+      SMOKE_PROTECTED_PATHS: ${{ vars.SMOKE_PROTECTED_PATHS }}
+    steps:
+      - uses: actions/checkout@<<PIN-SHA-actions-checkout>>
+        with:
+          persist-credentials: false
+      - uses: azure/login@<<PIN-SHA-azure-login>>
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      # The staging slot keeps the version that was live before the last swap. The job switches are slot-sticky (infra compute module),
+      # so after the swap the jobs run only in the production slot.
+      - name: Swap the staging slot back into production
+        run: |
+          set -euo pipefail
+          az webapp deployment slot swap -g "$RG" -n "$APP" --slot staging --target-slot production
+      - name: Smoke test production
+        run: |
+          set -euo pipefail
+          host="$(az webapp show -g "$RG" -n "$APP" --query defaultHostName -o tsv)"
+          bash .github/scripts/smoke.sh "https://${host}"

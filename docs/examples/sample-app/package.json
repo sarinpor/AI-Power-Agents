@@ -1,0 +1,9 @@
+{
+  "name": "room-booking-sample",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Sample meeting-room booking module used to test the verify-against-requirements skill",
+  "scripts": {
+    "test": "node --test"
+  }
+}

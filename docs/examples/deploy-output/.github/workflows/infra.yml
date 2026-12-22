@@ -1,0 +1,150 @@
+# Source: ADR-014 (Terraform), ADR-015, Deploy Plan Rules 1 and 6, checklist A and B (no untrusted code with cloud credentials; separate
+#         infrastructure identity per environment; remote locked state)
+# PROVISIONAL: ADR-014 Proposed
+# PROVISIONAL: ADR-015 Proposed
+# PROVISIONAL: ADR-001 Proposed — blocked by AQ-001
+# NOT RUN, NOT VALIDATED: Terraform and actionlint are not installed. Every "<<PIN-...>>" marker must be replaced before first run.
+#
+# Pull requests: formatting and validation only, with NO cloud credentials (pull-request code never sees an identity).
+# Plan and apply run only by manual dispatch, per environment:
+#   plan  -> GitHub environment <env>-infra         (identity: infrastructure-deployment identity of that environment)
+#   apply -> GitHub environment <env>-infra-apply   (prod: required reviewers = the named approver group, AQ-010)
+# The infrastructure-deployment identities and their two federated credentials per environment are created by hand (manual prerequisite P-03).
+name: infra
+
+on:
+  pull_request:
+    paths:
+      - "infra/**"
+      - ".github/workflows/infra.yml"
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment to plan or apply
+        type: choice
+        options: [dev, test, prod]
+        required: true
+      action:
+        description: plan only, or plan then apply
+        type: choice
+        options: [plan, apply]
+        default: plan
+
+permissions: {}
+
+concurrency:
+  group: infra-${{ inputs.environment || github.ref }}
+  cancel-in-progress: false
+
+env:
+  TERRAFORM_VERSION: "<<PIN-VERSION-terraform>>"
+
+jobs:
+  static:
+    runs-on: ${{ vars.RUNNER_IMAGE }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@<<PIN-SHA-actions-checkout>>
+        with:
+          persist-credentials: false
+      - name: Refuse an unpinned Terraform
+        run: |
+          case "$TERRAFORM_VERSION" in *"<<"*) echo "::error::TERRAFORM_VERSION is not pinned (plan section 11)"; exit 1 ;; esac
+      - uses: hashicorp/setup-terraform@<<PIN-SHA-hashicorp-setup-terraform>>
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+      - run: terraform -chdir=infra fmt -check -recursive
+      - run: terraform -chdir=infra init -backend=false
+      - run: terraform -chdir=infra validate
+
+  plan:
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    needs: [static]
+    runs-on: ${{ vars.RUNNER_IMAGE }}
+    environment: ${{ inputs.environment }}-infra
+    permissions:
+      id-token: write
+      contents: read
+    outputs:
+      plan_sha: ${{ steps.plan.outputs.plan_sha }}
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+    steps:
+      - uses: actions/checkout@<<PIN-SHA-actions-checkout>>
+        with:
+          persist-credentials: false
+      - name: Refuse placeholders in the parameter file
+        run: |
+          if grep -n '<<' "infra/environments/${{ inputs.environment }}.tfvars" | grep -v '^[0-9]*:[[:space:]]*#'; then
+            echo "::error::Placeholders remain in the parameter file (manual prerequisites, plan section 8)."; exit 1
+          fi
+      - uses: hashicorp/setup-terraform@<<PIN-SHA-hashicorp-setup-terraform>>
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+      - uses: azure/login@<<PIN-SHA-azure-login>>
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Init with the environment's remote state
+        run: |
+          terraform -chdir=infra init \
+            -backend-config="resource_group_name=${{ vars.STATE_RESOURCE_GROUP }}" \
+            -backend-config="storage_account_name=${{ vars.STATE_STORAGE_ACCOUNT }}" \
+            -backend-config="container_name=${{ vars.STATE_CONTAINER }}" \
+            -backend-config="key=${{ inputs.environment }}.tfstate"
+      - name: Plan (reviewed by a human before apply)
+        id: plan
+        run: |
+          set -euo pipefail
+          terraform -chdir=infra plan -input=false -lock-timeout=60s \
+            -var-file="environments/${{ inputs.environment }}.tfvars" -out=tfplan
+          terraform -chdir=infra show -no-color tfplan | tee plan.txt
+          echo "plan_sha=$(sha256sum plan.txt | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+  apply:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.action == 'apply' }}
+    needs: [plan]
+    runs-on: ${{ vars.RUNNER_IMAGE }}
+    environment: ${{ inputs.environment }}-infra-apply
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+    steps:
+      - uses: actions/checkout@<<PIN-SHA-actions-checkout>>
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@<<PIN-SHA-hashicorp-setup-terraform>>
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+      - uses: azure/login@<<PIN-SHA-azure-login>>
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Init
+        run: |
+          terraform -chdir=infra init \
+            -backend-config="resource_group_name=${{ vars.STATE_RESOURCE_GROUP }}" \
+            -backend-config="storage_account_name=${{ vars.STATE_STORAGE_ACCOUNT }}" \
+            -backend-config="container_name=${{ vars.STATE_CONTAINER }}" \
+            -backend-config="key=${{ inputs.environment }}.tfstate"
+      - name: Re-plan and refuse to apply anything different from the reviewed plan
+        run: |
+          set -euo pipefail
+          terraform -chdir=infra plan -input=false -lock-timeout=60s \
+            -var-file="environments/${{ inputs.environment }}.tfvars" -out=tfplan
+          terraform -chdir=infra show -no-color tfplan > plan.txt
+          [ "$(sha256sum plan.txt | cut -d' ' -f1)" = "${{ needs.plan.outputs.plan_sha }}" ] || {
+            echo "::error::The plan changed since it was reviewed. Run plan again and review it."; exit 1; }
+      - name: Apply the reviewed plan
+        run: terraform -chdir=infra apply -input=false -lock-timeout=60s tfplan
